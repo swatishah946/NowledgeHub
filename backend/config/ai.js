@@ -6,16 +6,50 @@ const int = (value, fallback) => {
     return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 };
 
+const nonNegativeInt = (value, fallback) => {
+    const parsed = Number.parseInt(value, 10);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+};
+
 const float = (value, fallback) => {
     const parsed = Number.parseFloat(value);
     return Number.isFinite(parsed) ? parsed : fallback;
 };
 
+// "a, b ,c" -> ["a", "b", "c"]
+export const parseModelList = (value) =>
+    [...new Set(String(value ?? "").split(",").map((m) => m.trim()).filter(Boolean))];
+
+// Model list for one task, tried in order until one answers.
+//   GEMINI_CHAT_MODELS="gemini-3.8-flash,gemini-3.6-flash,..." replaces the whole list.
+//   GEMINI_CHAT_MODEL (older single-model setting) is put in front of the defaults.
+const modelChain = (listEnv, singleEnv, defaults) => {
+    const list = parseModelList(listEnv);
+    if (list.length) return list;
+    return parseModelList([singleEnv, ...defaults].filter(Boolean).join(","));
+};
+
+// Default fallback order. To add a new Gemini model, put its name in the
+// GEMINI_CHAT_MODELS / GEMINI_FAST_MODELS environment variable (no code change).
+export const DEFAULT_MODELS = {
+    // Chat, PDF answers and research reports: strongest Flash models first,
+    // then the Flash-Lite models, which stay available when Flash is overloaded.
+    chat: ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+    // Quiz and roadmap JSON: fast, cheap models first, Flash models as backup.
+    fast: ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash"],
+};
+
+const models = {
+    chat: modelChain(process.env.GEMINI_CHAT_MODELS, process.env.GEMINI_CHAT_MODEL, DEFAULT_MODELS.chat),
+    fast: modelChain(process.env.GEMINI_FAST_MODELS, process.env.GEMINI_FAST_MODEL, DEFAULT_MODELS.fast),
+};
+
 export const AI_CONFIG = {
-    // Gemini 3.6 Flash: main model for chat, PDF answers and research reports.
-    chatModel: process.env.GEMINI_CHAT_MODEL || "gemini-3.6-flash",
-    // Gemini 3.5 Flash-Lite: cheaper/faster model for simple JSON tasks (quiz, roadmap).
-    fastModel: process.env.GEMINI_FAST_MODEL || "gemini-3.5-flash-lite",
+    // Ordered model lists per task ("tier"). The first model that answers wins.
+    models,
+    // First (preferred) model of each list, used in logs and scripts.
+    chatModel: models.chat[0],
+    fastModel: models.fast[0],
 
     // Embeddings. gemini-embedding-2 is Google's recommended replacement for
     // gemini-embedding-001. 768 dimensions keeps each vector ~6 KB instead of
@@ -35,7 +69,21 @@ export const AI_CONFIG = {
     },
 
     // Network behaviour for every Gemini call.
+    // Timeout for the last model in a list (or a single-model call).
     requestTimeoutMs: int(process.env.GEMINI_TIMEOUT_MS, 60_000),
+    // Shorter timeout for a model that still has a fallback behind it, so an
+    // overloaded model is abandoned quickly instead of holding the user.
+    fallbackTimeoutMs: int(process.env.GEMINI_FALLBACK_TIMEOUT_MS, 30_000),
+    // Whole-request budget across all models; stays under the frontend's 2-minute timeout.
+    totalTimeoutMs: int(process.env.GEMINI_TOTAL_TIMEOUT_MS, 100_000),
+    // After a model fails with "busy" (429/5xx/timeout) it is skipped for this long.
+    modelCooldownMs: int(process.env.GEMINI_MODEL_COOLDOWN_MS, 60_000),
+    // A model name that doesn't exist (404) is skipped for longer.
+    missingModelCooldownMs: 10 * 60_000,
+    // Retries on the same model before moving to the next one. 0 = switch at once,
+    // because an overloaded model rarely recovers within a few seconds.
+    retriesPerModel: nonNegativeInt(process.env.GEMINI_RETRIES_PER_MODEL, 0),
+    // Retries on the last model in the list, when there is nothing left to switch to.
     maxRetries: int(process.env.GEMINI_MAX_RETRIES, 3),
     retryBaseDelayMs: int(process.env.GEMINI_RETRY_BASE_MS, 1_000),
     retryMaxDelayMs: 10_000,

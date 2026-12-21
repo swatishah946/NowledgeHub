@@ -12,7 +12,7 @@ const CHAT_SYSTEM_PROMPT =
 export const aiChatBot = async (query, history = []) => {
     const recent = history.slice(-AI_CONFIG.chatHistoryMessages);
     return generateText({
-        model: AI_CONFIG.chatModel,
+        tier: "chat",
         system: CHAT_SYSTEM_PROMPT,
         messages: [...recent, { role: "user", text: query }],
         maxOutputTokens: AI_CONFIG.maxOutputTokens.chat,
@@ -78,7 +78,7 @@ export const validateQuiz = (quiz, topic) => {
 
 export const generateQuiz = async (topic) => {
     const quiz = await generateJson({
-        model: AI_CONFIG.fastModel,
+        tier: "fast",
         system: "You write accurate multiple-choice quizzes for students. Return only JSON.",
         prompt:
             `Create a multiple-choice quiz about: "${topic}". ` +
@@ -135,7 +135,7 @@ export const validateRoadmap = (roadmap, goal) => {
 
 export const generateRoadmap = async (goal) => {
     const roadmap = await generateJson({
-        model: AI_CONFIG.fastModel,
+        tier: "fast",
         system: "You design practical learning roadmaps for students. Return only JSON.",
         prompt:
             `Create a learning roadmap for: "${goal}". Include exactly ${ROADMAP_STEPS} distinct, ordered steps ` +

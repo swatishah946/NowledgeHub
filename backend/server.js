@@ -23,7 +23,7 @@ const checkEnv = () => {
     const emailProvider = getEmailProvider();
     if (emailProvider) console.log(`📧 Email provider: ${emailProvider === "brevo" ? "Brevo API" : "SMTP (Nodemailer)"}, sender ${getSender().email}`);
     else console.warn("⚠️ No email provider (BREVO_API_KEY or EMAIL_USER/EMAIL_PASS) set: OTP codes will be printed to the console (dev only).");
-    console.log(`🤖 Models: chat=${AI_CONFIG.chatModel}, fast=${AI_CONFIG.fastModel}, embeddings=${AI_CONFIG.embeddingModel} (${AI_CONFIG.embeddingDimensions} dims)`);
+    console.log(`🤖 Models: chat=[${AI_CONFIG.models.chat.join(" → ")}], fast=[${AI_CONFIG.models.fast.join(" → ")}], embeddings=${AI_CONFIG.embeddingModel} (${AI_CONFIG.embeddingDimensions} dims)`);
 };
 
 const start = async () => {

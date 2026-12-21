@@ -10,8 +10,10 @@ const httpError = (status, message = `HTTP ${status}`) => Object.assign(new Erro
 
 const fakeClient = ({ generate, embed }) => ({ models: { generateContent: generate, embedContent: embed } });
 
-test("defaults to Gemini 3.6 Flash / 3.5 Flash-Lite / gemini-embedding-2", () => {
-    assert.equal(AI_CONFIG.chatModel, "gemini-3.6-flash");
+test("defaults: Flash models first for chat, Flash-Lite first for JSON, gemini-embedding-2", () => {
+    assert.deepEqual(AI_CONFIG.models.chat, ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]);
+    assert.deepEqual(AI_CONFIG.models.fast, ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash"]);
+    assert.equal(AI_CONFIG.chatModel, "gemini-3.8-flash");
     assert.equal(AI_CONFIG.fastModel, "gemini-3.5-flash-lite");
     assert.equal(AI_CONFIG.embeddingModel, "gemini-embedding-2");
 });
@@ -29,15 +31,16 @@ test("generateText sends system instruction, no temperature, and ends with a use
         ],
     });
     assert.equal(text, "Hello!");
-    assert.equal(request.model, "gemini-3.6-flash");
+    assert.equal(request.model, "gemini-3.8-flash");
     assert.equal(request.config.systemInstruction, "be nice");
     assert.equal("temperature" in request.config, false, "Gemini 3 deprecates temperature");
     assert.equal(request.contents.at(-1).role, "user");
     assert.equal(request.contents.length, 3);
-    assert.equal(request.config.httpOptions.timeout, AI_CONFIG.requestTimeoutMs);
+    // first model has fallbacks behind it, so it gets the shorter timeout
+    assert.equal(request.config.httpOptions.timeout, AI_CONFIG.fallbackTimeoutMs);
 });
 
-test("generateText retries a 429 and succeeds", async () => {
+test("a single explicit model retries a 429 and succeeds", async () => {
     let calls = 0;
     __setClientForTests(
         fakeClient({
@@ -48,7 +51,7 @@ test("generateText retries a 429 and succeeds", async () => {
             },
         })
     );
-    assert.equal(await generateText({ prompt: "x" }), "ok");
+    assert.equal(await generateText({ model: "gemini-3.8-flash", prompt: "x" }), "ok");
     assert.equal(calls, 2);
 });
 

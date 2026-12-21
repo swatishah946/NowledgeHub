@@ -4,7 +4,7 @@
 
 import { GoogleGenAI } from "@google/genai";
 import { AI_CONFIG } from "../config/ai.js";
-import { withRetry, getStatus } from "../utils/retry.js";
+import { withRetry, getStatus, isRetryableError } from "../utils/retry.js";
 
 export class AIServiceError extends Error {
     constructor(message, { status = 502, code = "AI_ERROR", cause } = {}) {
@@ -34,8 +34,9 @@ export const getClient = () => {
 };
 
 // Lets tests inject a fake client.
-export const __setClientForTests = (fake) => {
+export const __setClientForTests = (fake, { resetModelHealth = true } = {}) => {
     client = fake;
+    if (resetModelHealth) modelCooldowns.clear();
 };
 
 // Turns raw SDK errors into errors with a safe message for users and a
@@ -89,18 +90,124 @@ export const toAIServiceError = (error) => {
     });
 };
 
+const retryOptions = (label, retries) => ({
+    retries,
+    baseDelayMs: AI_CONFIG.retryBaseDelayMs,
+    maxDelayMs: AI_CONFIG.retryMaxDelayMs,
+    onRetry: (error, attempt, delay) =>
+        console.warn(`⚠️ ${label} failed (status ${getStatus(error) ?? "network"}), retry ${attempt}/${retries} in ${delay}ms`),
+});
+
 const callWithRetry = (label, fn) =>
-    withRetry(fn, {
-        retries: AI_CONFIG.maxRetries,
-        baseDelayMs: AI_CONFIG.retryBaseDelayMs,
-        maxDelayMs: AI_CONFIG.retryMaxDelayMs,
-        onRetry: (error, attempt, delay) =>
-            console.warn(`⚠️ ${label} failed (status ${getStatus(error) ?? "network"}), retry ${attempt}/${AI_CONFIG.maxRetries} in ${delay}ms`),
-    }).catch((error) => {
+    withRetry(fn, retryOptions(label, AI_CONFIG.maxRetries)).catch((error) => {
         throw toAIServiceError(error);
     });
 
-const httpOptions = () => ({ timeout: AI_CONFIG.requestTimeoutMs });
+const httpOptions = (timeout = AI_CONFIG.requestTimeoutMs) => ({ timeout });
+
+/* ----------------------------- Model fallback ----------------------------- */
+
+// model -> timestamp until which the model is skipped (it recently failed as busy/missing).
+const modelCooldowns = new Map();
+
+export const __resetModelHealthForTests = () => modelCooldowns.clear();
+
+const isCoolingDown = (model, now = Date.now()) => (modelCooldowns.get(model) ?? 0) > now;
+
+const isTimeoutError = (error) =>
+    error?.name === "AbortError" || /timed? ?out|aborted/i.test(String(error?.message ?? ""));
+
+const FALLBACK_STATUS = new Set([404, 408, 429, 500, 502, 503, 504]);
+
+/**
+ * Should we try the next model after this error?
+ * Yes for "this model is busy, down or missing". No for problems that would
+ * fail the same way on every model: bad API key (400/401/403), bad request,
+ * or content blocked by safety filters.
+ */
+export const shouldFallback = (error) => {
+    if (error?.fallback === false) return false;
+    if (error?.fallback === true) return true;
+    const status = Number(getStatus(error));
+    if (status) return FALLBACK_STATUS.has(status);
+    return isTimeoutError(error) || isRetryableError(error);
+};
+
+const BLOCKED_FINISH_REASONS = new Set(["SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION"]);
+
+/** The models to try for a request, in order: configured list minus the ones cooling down. */
+export const modelsToTry = ({ tier = "chat", model } = {}) => {
+    if (model) return [model]; // explicit single model (scripts, checks)
+    const list = AI_CONFIG.models[tier] ?? AI_CONFIG.models.chat;
+    const healthy = list.filter((m) => !isCoolingDown(m));
+    // If every model failed recently, try them all again rather than refusing outright.
+    return healthy.length ? healthy : list;
+};
+
+/**
+ * Runs `call(model, timeoutMs)` on each model in turn until one succeeds.
+ * - Busy/missing models are skipped for a while (a simple circuit breaker).
+ * - Models with a fallback behind them get a shorter timeout and no retries.
+ * - The whole thing stays inside AI_CONFIG.totalTimeoutMs.
+ */
+export async function withModelFallback(models, call) {
+    const deadline = Date.now() + AI_CONFIG.totalTimeoutMs;
+    let lastError;
+
+    for (let i = 0; i < models.length; i++) {
+        const model = models[i];
+        const isLast = i === models.length - 1;
+        const remaining = deadline - Date.now();
+        if (remaining < 2_000) break;
+
+        const baseTimeout = isLast ? AI_CONFIG.requestTimeoutMs : AI_CONFIG.fallbackTimeoutMs;
+        const retries = isLast ? AI_CONFIG.maxRetries : AI_CONFIG.retriesPerModel;
+        const attempt = () => {
+            const timeout = Math.min(baseTimeout, deadline - Date.now());
+            if (timeout < 1_000) throw Object.assign(new Error("AI request time budget used up"), { name: "AbortError" });
+            return call(model, timeout);
+        };
+
+        try {
+            const result = await withRetry(attempt, {
+                ...retryOptions(`Gemini ${model}`, retries),
+                // Our own errors (empty/blocked answers) are not retried on the same model,
+                // and no retry starts once the time budget is nearly used up.
+                shouldRetry: (error) =>
+                    !(error instanceof AIServiceError) && isRetryableError(error) && deadline - Date.now() > 2_000,
+            });
+            modelCooldowns.delete(model);
+            if (i > 0) console.warn(`↪️ Answered by fallback model ${model} (preferred: ${models[0]})`);
+            return result;
+        } catch (error) {
+            lastError = error;
+            if (!shouldFallback(error)) break;
+
+            const status = Number(getStatus(error));
+            const cooldown = status === 404 ? AI_CONFIG.missingModelCooldownMs : AI_CONFIG.modelCooldownMs;
+            if (models.length > 1) modelCooldowns.set(model, Date.now() + cooldown);
+
+            const reason = status || (isTimeoutError(error) ? "timeout" : error?.code ?? "network");
+            if (status === 404) console.error(`❌ Gemini model "${model}" not found. Check GEMINI_CHAT_MODELS / GEMINI_FAST_MODELS.`);
+            console.warn(
+                isLast || models.length === 1
+                    ? `⚠️ Gemini ${model} unavailable (${reason}); no fallback model left`
+                    : `⚠️ Gemini ${model} unavailable (${reason}) → trying ${models[i + 1]}`
+            );
+        }
+    }
+
+    if (lastError instanceof AIServiceError) throw lastError;
+    if (!lastError || shouldFallback(lastError)) {
+        if (lastError && Number(getStatus(lastError)) === 404 && models.length === 1) throw toAIServiceError(lastError);
+        throw new AIServiceError("The AI service is busy right now. Please try again in a minute.", {
+            status: 503,
+            code: "GEMINI_UNAVAILABLE",
+            cause: lastError,
+        });
+    }
+    throw toAIServiceError(lastError);
+}
 
 /**
  * messages: [{ role: "user" | "model", text }]. The last message must be from
@@ -111,38 +218,47 @@ export const toContents = (messages) =>
         .filter((m) => m && typeof m.text === "string" && m.text.trim())
         .map((m) => ({ role: m.role === "model" ? "model" : "user", parts: [{ text: m.text }] }));
 
-export async function generateText({ model = AI_CONFIG.chatModel, system, messages, prompt, maxOutputTokens = AI_CONFIG.maxOutputTokens.chat, json }) {
+/**
+ * tier: "chat" (chat, PDF answers, research) or "fast" (quiz/roadmap JSON).
+ * Tries each model of the tier in order until one answers.
+ * Pass `model` to use exactly one model with no fallback.
+ */
+export async function generateText({ tier = "chat", model, system, messages, prompt, maxOutputTokens = AI_CONFIG.maxOutputTokens.chat, json }) {
     const contents = messages ? toContents(messages) : toContents([{ role: "user", text: prompt }]);
     if (!contents.length || contents[contents.length - 1].role !== "user") {
         throw new AIServiceError("Invalid AI request.", { status: 400, code: "BAD_AI_REQUEST" });
     }
 
-    const config = { maxOutputTokens, httpOptions: httpOptions() };
-    if (system) config.systemInstruction = system;
+    const baseConfig = { maxOutputTokens };
+    if (system) baseConfig.systemInstruction = system;
     if (json) {
-        config.responseMimeType = "application/json";
-        if (json.schema) config.responseJsonSchema = json.schema;
+        baseConfig.responseMimeType = "application/json";
+        if (json.schema) baseConfig.responseJsonSchema = json.schema;
     }
 
     const ai = getClient();
-    const response = await callWithRetry(`Gemini ${model}`, () =>
-        ai.models.generateContent({ model, contents, config })
-    );
+    return withModelFallback(modelsToTry({ tier, model }), async (currentModel, timeout) => {
+        const config = { ...baseConfig, httpOptions: httpOptions(timeout) };
+        const response = await ai.models.generateContent({ model: currentModel, contents, config });
 
-    const text = response?.text;
-    if (!text || !text.trim()) {
-        const finish = response?.candidates?.[0]?.finishReason;
-        const blocked = response?.promptFeedback?.blockReason;
-        console.error(`❌ Empty Gemini response (finishReason=${finish}, blockReason=${blocked})`);
-        throw new AIServiceError(
-            blocked ? "This request was blocked by the AI safety filters." : "The AI returned an empty response. Please try again.",
-            { status: 502, code: "GEMINI_EMPTY" }
-        );
-    }
-    if (response?.candidates?.[0]?.finishReason === "MAX_TOKENS") {
-        console.warn(`⚠️ Gemini ${model} hit maxOutputTokens (${maxOutputTokens}); answer may be cut short.`);
-    }
-    return text;
+        const text = response?.text;
+        if (!text || !text.trim()) {
+            const finish = response?.candidates?.[0]?.finishReason;
+            const blocked = response?.promptFeedback?.blockReason || BLOCKED_FINISH_REASONS.has(finish);
+            console.error(`❌ Empty Gemini response from ${currentModel} (finishReason=${finish}, blockReason=${response?.promptFeedback?.blockReason})`);
+            const error = new AIServiceError(
+                blocked ? "This request was blocked by the AI safety filters." : "The AI returned an empty response. Please try again.",
+                { status: 502, code: "GEMINI_EMPTY" }
+            );
+            // A blank answer may be a glitch of this model, so try the next one; a safety block would repeat.
+            error.fallback = !blocked;
+            throw error;
+        }
+        if (response?.candidates?.[0]?.finishReason === "MAX_TOKENS") {
+            console.warn(`⚠️ Gemini ${currentModel} hit maxOutputTokens (${maxOutputTokens}); answer may be cut short.`);
+        }
+        return text;
+    });
 }
 
 // Pulls the first JSON object out of a model response, even if it is wrapped
@@ -159,8 +275,8 @@ export const extractJson = (text) => {
     }
 };
 
-export async function generateJson({ model = AI_CONFIG.fastModel, system, prompt, schema, maxOutputTokens = AI_CONFIG.maxOutputTokens.json }) {
-    const text = await generateText({ model, system, prompt, maxOutputTokens, json: { schema } });
+export async function generateJson({ tier = "fast", model, system, prompt, schema, maxOutputTokens = AI_CONFIG.maxOutputTokens.json }) {
+    const text = await generateText({ tier, model, system, prompt, maxOutputTokens, json: { schema } });
     try {
         return extractJson(text);
     } catch (error) {
