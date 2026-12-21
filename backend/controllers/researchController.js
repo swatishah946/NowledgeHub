@@ -66,7 +66,7 @@ export const performDeepResearch = async (req, res) => {
     }
 
     const body = await generateText({
-        model: AI_CONFIG.chatModel,
+        tier: "chat",
         system: RESEARCH_SYSTEM_PROMPT,
         prompt: `${buildResearchContext(query, { ...searchResult, results })}\n\nWrite the report on: ${query}`,
         maxOutputTokens: AI_CONFIG.maxOutputTokens.research,

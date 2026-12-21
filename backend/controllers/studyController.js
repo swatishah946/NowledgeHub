@@ -176,7 +176,7 @@ export const chatWithPDF = async (req, res) => {
         // STAGE 5: generation grounded in the retrieved excerpts
         const generationStart = Date.now();
         const answer = await generateText({
-            model: AI_CONFIG.chatModel,
+            tier: "chat",
             system: RAG_SYSTEM_PROMPT,
             prompt: `${buildRagContext(results)}\n\nQuestion: ${query}`,
             maxOutputTokens: AI_CONFIG.maxOutputTokens.rag,
